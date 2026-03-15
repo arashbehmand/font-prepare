@@ -1,0 +1,2 @@
+fonttools>=4.28
+hyperglot>=0.6

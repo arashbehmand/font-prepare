@@ -1,0 +1,5 @@
+*.py
+fonts-*/
+.vscode/
+__pycache__/
+debug-render/
