@@ -14,6 +14,7 @@ Requirements:
 """
 
 import argparse
+import math
 import shutil
 import webbrowser
 from pathlib import Path
@@ -197,6 +198,10 @@ def _ink_interval_px(hist: "list[float]", pct: float = 0.85) -> tuple[int, int, 
 
 
 DEBUG_DIR = Path("debug-render")
+
+# Safety limits for a single outline rescale (a wildly different factor usually
+# means the measurement was fooled by a decorative design, not that it is right).
+MIN_SCALE, MAX_SCALE = 0.5, 2.5
 
 
 def _rendered_ref_height(font_path: str, sample: str, upm: int,
@@ -392,6 +397,12 @@ def _get_visual_ref_size(font: TTFont, sample: str,
         # Fallback: rendered, then bbox
         metric = "rendered"
 
+    if metric == "arabic":
+        v = _get_arabic_ascender_height(font)
+        if v and 0 < v <= upm * 1.15:
+            return v, "arabic"
+        metric = "rendered"
+
     if metric == "rendered":
         ref_h = _rendered_ref_height(font_path, sample, upm,
                                       debug_path=debug_path) if font_path else None
@@ -416,17 +427,46 @@ def _get_visual_ref_size(font: TTFont, sample: str,
     return max(ref_h, geomean), "bbox"
 
 
+def _glyph_top(font: TTFont, gname: str) -> int | None:
+    """yMax of a glyph's real outline (works for glyf and CFF alike)."""
+    from fontTools.pens.boundsPen import BoundsPen
+    try:
+        gs = font.getGlyphSet()
+        bp = BoundsPen(gs)
+        gs[gname].draw(bp)
+    except Exception:
+        return None
+    return round(bp.bounds[3]) if bp.bounds and bp.bounds[3] > 0 else None
+
+
 def _get_x_height(font: TTFont) -> int | None:
-    os2 = font["OS/2"]
-    v = getattr(os2, "sxHeight", None)
-    if v:
-        return v
-    cmap = font.getBestCmap()
-    if cmap and 0x78 in cmap and "glyf" in font:  # 'x' = U+0078
-        g = font["glyf"][cmap[0x78]]
-        g.recalcBounds(font["glyf"])
-        return getattr(g, "yMax", None)
-    return None
+    """
+    Measured Latin x-height: median top of the flat-topped lowercase x, z, v, w.
+
+    OS/2.sxHeight is declared metadata — it is absent in many fonts and wrong
+    by up to ~8% of the em in others — so it is only a fallback.
+    """
+    cmap = font.getBestCmap() or {}
+    tops = sorted(t for cp in (0x78, 0x7A, 0x76, 0x77)
+                  if cp in cmap and (t := _glyph_top(font, cmap[cp])))
+    if tops:
+        return tops[len(tops) // 2]
+    return getattr(font["OS/2"], "sxHeight", None) or None
+
+
+def _get_arabic_ascender_height(font: TTFont) -> int | None:
+    """
+    Arabic cap-height analogue: median top of alef (U+0627) and lam (U+0644).
+
+    Calibrated against eyeballed side-by-sides of real Persian fonts that look
+    equally sized: ascender height varied only 1.07-1.12x across them, whereas
+    medial beh/seen "tooth" height varied 2.1x and letter advance 1.28x.  The eye
+    reads Persian size from the ascenders, not from the short joined body.
+    """
+    cmap = font.getBestCmap() or {}
+    tops = sorted(t for cp in (0x627, 0x644)
+                  if cp in cmap and (t := _glyph_top(font, cmap[cp])))
+    return tops[len(tops) // 2] if tops else None
 
 
 def _codepoints(font: TTFont) -> set[int]:
@@ -459,7 +499,7 @@ def analyze_font(path: Path) -> dict:
 
         is_arabic = bool(_codepoints(font) & ARABIC_RANGE)
         sample    = ARABIC_SAMPLE if is_arabic else LATIN_SAMPLE
-        _metric   = "rendered" if is_arabic else "xheight"
+        _metric   = "arabic" if is_arabic else "xheight"
         cap_h, cap_metric = _get_visual_ref_size(font, sample, metric=_metric,
                                                  font_path=str(path))
         x_h       = _get_x_height(font)
@@ -637,25 +677,210 @@ def scale_outlines(font: TTFont, target_ratio: float = 0.70,
         return False
 
     target_cap = target_ratio * upm
-    if abs(cap - target_cap) / upm < 0.02:
+    if abs(cap - target_cap) / upm < 0.01:
         print(f"  [~] Visual size already {cap/upm:.1%} of UPM ({ref_label}) — no scaling needed")
         return False
 
-    scale    = target_cap / cap
+    actual = _apply_scale(font, target_cap / cap)
+    print(f"  [OK] Scaled outlines x{actual:.3f} ({ref_label}): {cap} -> ~{round(cap*actual)} "
+          f"({cap/upm:.1%} -> {cap*actual/upm:.1%} of UPM={upm})")
+    return True
+
+
+def _flatten_cff_seac(font: TTFont) -> int:
+    """
+    Rebuild legacy 'seac' accented glyphs (4-operand endchar) as plain outlines.
+
+    seac operands are character *codes*, not coordinates, but scale_upem multiplies
+    them like coordinates — silently pointing accents at the wrong glyph, or
+    crashing on save.  Redrawing the composite as a flat outline avoids both.
+    Returns the number of glyphs rebuilt.
+    """
+    if "CFF " not in font:
+        return 0
+    from fontTools.pens.t2CharStringPen import T2CharStringPen
+
+    cff = font["CFF "].cff
+    cff.desubroutinize()      # scale_upem does this anyway; seac operands may hide in subrs
+    top = cff[0]
+    charstrings = top.CharStrings
+    glyphset = font.getGlyphSet()
+    rebuilt = 0
+    for name in list(charstrings.keys()):
+        cs = charstrings[name]
+        cs.decompile()
+        prog = cs.program
+        if not prog or prog[-1] != "endchar":
+            continue
+        operands = 0
+        for tok in reversed(prog[:-1]):
+            if isinstance(tok, (int, float)):
+                operands += 1
+            else:
+                break
+        if operands < 4:          # plain endchar (optionally preceded by a width)
+            continue
+        pen = T2CharStringPen(font["hmtx"][name][0], glyphset)
+        glyphset[name].draw(pen)
+        charstrings[name] = pen.getCharString(top.Private, cff.GlobalSubrs)
+        rebuilt += 1
+    return rebuilt
+
+
+def _apply_scale(font: TTFont, scale: float) -> float:
+    """
+    Scale all outlines/advances/metrics by `scale` (clamped to MIN_SCALE..MAX_SCALE).
+    Returns the factor actually applied (UPM is integer, so it is slightly rounded).
+    """
+    from fontTools.ttLib.scaleUpem import scale_upem
+
+    if not (MIN_SCALE <= scale <= MAX_SCALE):
+        clamped = min(max(scale, MIN_SCALE), MAX_SCALE)
+        print(f"  [!] Wanted x{scale:.2f}, clamped to x{clamped:.2f} (decorative/unusual design?)")
+        scale = clamped
+
+    flattened = _flatten_cff_seac(font)
+    if flattened:
+        print(f"  [i] Rebuilt {flattened} legacy seac accent glyph(s) as plain outlines")
+
+    head = font["head"]
+    upm = head.unitsPerEm
     temp_upm = round(upm / scale)
 
-    # Sandwich: temporarily shrink the UPM so scale_upem stretches everything back
+    # Sandwich: temporarily shrink the UPM so scale_upem stretches everything back.
+    # scale_upem handles glyf and CFF/CFF2 outlines, advances, GPOS/GDEF, hhea, OS/2.
     head.unitsPerEm = temp_upm
     scale_upem(font, upm)          # scales all tables from temp_upm -> upm
 
-    # Hinting is now invalid — drop the tables
-    for tbl in ("fpgm", "prep", "cvt "):
+    # Tables scale_upem does not rescale, or whose contents are now invalid.
+    # Hinting is useless after scaling; Graphite (Silf) rules carry design-unit
+    # numbers and are only read by Graphite engines, not by KOReader/FreeType.
+    for tbl in ("fpgm", "prep", "cvt ", "hdmx", "VDMX", "LTSH",
+                "Silf", "Glat", "Gloc", "Feat", "Sill"):
         if tbl in font:
             del font[tbl]
+    return upm / temp_upm
 
-    print(f"  [OK] Scaled outlines ({ref_label}): {cap} -> ~{round(cap*scale)} "
-          f"({cap/upm:.1%} -> {target_ratio:.1%} of UPM={upm})")
+
+# ── Fused perceived-size scaling (see perceived_size.py) ───────────────────────
+
+CALIBRATION_FILE = Path("calibration.json")
+_UNTRUSTED: list[str] = []     # fonts left unscaled because their size features disagree
+_script_cache: dict[str, "str | None"] = {}
+
+
+def _font_script(path: Path) -> "str | None":
+    """'Arab' / 'Latn' for fonts the fusion can measure, else None."""
+    key = str(path)
+    if key not in _script_cache:
+        script = None
+        try:
+            f = TTFont(key, lazy=True)
+            cmap = f.getBestCmap() or {}
+            f.close()
+            if any(0x600 <= c < 0x700 for c in cmap):
+                script = "Arab"
+            elif all(ord(c) in cmap for c in "xnoeah"):
+                script = "Latn"
+        except Exception:
+            pass
+        _script_cache[key] = script
+    return _script_cache[key]
+
+
+def get_calibrations(fonts: list[Path], args) -> dict:
+    """
+    Per-script fusion calibration (reference sizes + per-feature noise), either
+    loaded from --calibration FILE if it exists, or learned from the input fonts
+    and written to calibration.json (or the --calibration path).
+    """
+    import perceived_size as ps
+    given = getattr(args, "calibration", None)
+    if given and Path(given).exists():
+        print(f"Using calibration from {given}")
+        return ps.load_calibration(Path(given))
+
+    collections: dict[str, list[dict]] = {"Arab": [], "Latn": []}
+    for p in fonts:
+        script = _font_script(p)
+        feats = ps.measure_features(str(p), script) if script else None
+        if feats:
+            collections[script].append(feats)
+
+    calibs: dict[str, dict] = {}
+    for script, rows in collections.items():
+        if len(rows) >= ps.MIN_COLLECTION:
+            calibs[script] = ps.calibrate(rows)
+            sig = ", ".join(f"{f}={v:.2f}" for f, v in calibs[script]["sigma"].items())
+            print(f"Calibrated {script} on {len(rows)} fonts (feature noise: {sig})")
+        elif rows:
+            print(f"  [!] Only {len(rows)} {script} fonts (< {ps.MIN_COLLECTION}): "
+                  f"cannot calibrate fusion, using legacy single-metric sizing for them")
+    target = Path(given) if given else CALIBRATION_FILE
+    if calibs:
+        ps.save_calibration(calibs, target)
+    return calibs
+
+
+def _preview_calibs(fonts: list[Path], args) -> dict:
+    """Calibration for commands that only display: reuse the one normalize wrote."""
+    import perceived_size as ps
+    existing = Path(getattr(args, "calibration", None) or CALIBRATION_FILE)
+    return ps.load_calibration(existing) if existing.exists() else get_calibrations(fonts, args)
+
+
+def fused_size(path: Path, calibs: dict) -> "dict | None":
+    """Fusion result for a font (see perceived_size.fuse), or None if not measurable."""
+    import perceived_size as ps
+    script = _font_script(path)
+    calib = calibs.get(script) if script else None
+    feats = ps.measure_features(str(path), script) if calib else None
+    return ps.fuse(feats, calib) if feats else None
+
+
+def _scale_with_fusion(font: TTFont, path: Path, calibs: dict) -> "bool | None":
+    """
+    Scale by the fused perceived-size consensus.
+    Returns True if scaled, False if deliberately left alone, None if fusion does
+    not apply to this font (caller falls back to the single-metric path).
+    """
+    fz = fused_size(path, calibs)
+    if fz is None:
+        return None
+    typical = 1.0 / fz["scale"]
+    if not fz["trusted"]:
+        worst = max(fz["residual"], key=lambda k: abs(fz["residual"][k]))
+        print(f"  [?] Mixed signals (chi={fz['chi']:.1f}, '{worst}' disagrees most; "
+              f"consensus x{typical:.2f} of typical) - left unscaled")
+        _UNTRUSTED.append(path.name)
+        return False
+    if abs(fz["scale"] - 1.0) < 0.02:
+        print(f"  [~] Already typical size (x{typical:.2f}) - no scaling needed")
+        return False
+    actual = _apply_scale(font, fz["scale"])
+    print(f"  [OK] Scaled outlines x{actual:.3f} (fused; was x{typical:.2f} of typical, chi={fz['chi']:.1f})")
     return True
+
+
+def _scale_font(font: TTFont, path: Path, info: dict, args, calibs: dict) -> None:
+    """Scale-mode entry point shared by normalize/process."""
+    if args.ref_metric in ("auto", "fused") and calibs and args.target_ratio is None:
+        if _scale_with_fusion(font, path, calibs) is not None:
+            return
+    sample = ARABIC_SAMPLE if info["is_arabic"] else LATIN_SAMPLE
+    ref, tgt = _resolve_ref("auto" if args.ref_metric == "fused" else args.ref_metric,
+                            args.target_ratio, info["is_arabic"])
+    scale_outlines(font, target_ratio=tgt, ref_metric=ref,
+                   sample=sample, font_path=str(path))
+
+
+def _report_untrusted() -> None:
+    if _UNTRUSTED:
+        print(f"\n{len(_UNTRUSTED)} font(s) left unscaled because their size measures disagree "
+              f"(decorative/unusual):")
+        for n in _UNTRUSTED:
+            print(f"  - {n}")
+        _UNTRUSTED.clear()
 
 
 # ── HTML Preview ───────────────────────────────────────────────────────────────
@@ -668,7 +893,7 @@ def _rel(path: Path) -> str:
         return path.as_posix()
 
 
-def _preview_meta(info: dict, prefix: str = "") -> str:
+def _preview_meta(info: dict, prefix: str = "", calibs: "dict | None" = None) -> str:
     if info.get("error"):
         return f"{prefix}{info['error']}"
 
@@ -679,11 +904,17 @@ def _preview_meta(info: dict, prefix: str = "") -> str:
     flags   = [t for t, v in [("variable", info.get("is_variable")),
                               ("CFF",      info.get("is_cff"))] if v]
     flag_s  = f" ({', '.join(flags)})" if flags else ""
-    return (f"{prefix}UPM={info['upm']} | ref={metric}:{cap_s} | "
+    size_s = ""
+    if calibs:
+        fz = fused_size(info["path"], calibs)
+        if fz:
+            size_s = f" | size=x{1 / fz['scale']:.2f}" + ("" if fz["trusted"] else " (?mixed signals)")
+    return (f"{prefix}UPM={info['upm']}{size_s} | ref={metric}:{cap_s} | "
             f"BTBD={btbd_s} | scripts={scripts}{flag_s}")
 
 
-def build_preview(input_dir: Path, output_dir: Path, infos: list[dict]):
+def build_preview(input_dir: Path, output_dir: Path, infos: list[dict],
+                  calibs: "dict | None" = None):
     face_decls: list[str] = []
     rows:       list[str] = []
 
@@ -711,8 +942,8 @@ def build_preview(input_dir: Path, output_dir: Path, infos: list[dict]):
         is_arabic = info.get("is_arabic", False)
         sample    = ARABIC_SAMPLE if is_arabic else LATIN_SAMPLE
         direction = "rtl" if is_arabic else "ltr"
-        meta_in  = _preview_meta(info, "in: ")
-        meta_out = (_preview_meta(out_info, "out: ") if out_info else
+        meta_in  = _preview_meta(info, "in: ", calibs)
+        meta_out = (_preview_meta(out_info, "out: ", calibs) if out_info else
                     "out: — not yet normalized —")
 
         out_cell = (
@@ -787,7 +1018,7 @@ def cmd_report(args):
                             " [CFF]" if info["is_cff"]      else ""])
         print(f"{path.name:<40} {info['upm']:>5} {cap_s:>6} {btbd_s:>6}  {scripts}{flags}")
 
-    build_preview(args.input, args.output, infos)
+    build_preview(args.input, args.output, infos, _preview_calibs(fonts, args))
     if not args.no_browser:
         webbrowser.open(PREVIEW_FILE.resolve().as_uri())
 
@@ -798,6 +1029,7 @@ def cmd_normalize(args):
         print(f"No fonts found in {args.input}/")
         return
 
+    calibs = get_calibrations(fonts, args)
     infos = []
     for path in fonts:
         info = analyze_font(path)
@@ -815,17 +1047,15 @@ def cmd_normalize(args):
         print(f"{'Scaling + normalizing' if mode == 'scale' else 'Normalizing'}: {path.name}")
 
         if mode == "scale":
-            sample = ARABIC_SAMPLE if info["is_arabic"] else LATIN_SAMPLE
-            ref, tgt = _resolve_ref(args.ref_metric, args.target_ratio, info["is_arabic"])
-            scale_outlines(font, target_ratio=tgt, ref_metric=ref,
-                           sample=sample, font_path=str(path))
+            _scale_font(font, path, info, args, calibs)
 
         normalize_metrics(font, btbd_ratio=args.btbd_ratio)
         font.save(str(out))
         font.close()
         print(f"  -> {out}")
 
-    build_preview(args.input, args.output, infos)
+    _report_untrusted()
+    build_preview(args.input, args.output, infos, calibs)
     if not args.no_browser:
         webbrowser.open(PREVIEW_FILE.resolve().as_uri())
 
@@ -864,23 +1094,15 @@ def cmd_label(args):
         font.close()
         print(f"  -> {out}")
 
-    build_preview(args.input, args.output, infos)
+    build_preview(args.input, args.output, infos, _preview_calibs(fonts, args))
     if not args.no_browser:
         webbrowser.open(PREVIEW_FILE.resolve().as_uri())
 
 
 def _effective_mode(mode: str, info: dict) -> str:
     """Return the mode to actually use, falling back when the font can't be scaled."""
-    if mode == "scale":
-        if info["is_cff"]:
-            reason = "CFF"
-        elif info["is_variable"]:
-            reason = "variable"
-        elif info.get("is_graphite"):
-            reason = "Graphite (Silf)"
-        else:
-            return "scale"
-        print(f"  {info['path'].name}: {reason} -> metrics mode only")
+    if mode == "scale" and info["is_variable"]:
+        print(f"  {info['path'].name}: variable -> metrics mode only")
         return "metrics"
     return mode
 
@@ -892,18 +1114,19 @@ def _resolve_ref(ref_metric: str, target_ratio: "float | None",
 
     ref_metric "auto" selects:
       - "xheight"  for Latin/other (perceived size = x-height)
-      - "rendered" for Arabic       (no x-height concept)
+      - "arabic"   for Arabic       (alef/lam ascender height)
 
     target_ratio None picks sensible defaults per metric:
       - xheight  -> 0.48  (typical mid-range x-height/UPM)
+      - arabic   -> 0.63  (median of a 146-font Arabic/Persian collection)
       - rendered -> 0.70
       - bbox     -> 0.70
     """
     if ref_metric == "auto":
-        ref_metric = "rendered" if is_arabic else "xheight"
+        ref_metric = "arabic" if is_arabic else "xheight"
 
     if target_ratio is None:
-        target_ratio = 0.48 if ref_metric == "xheight" else 0.70
+        target_ratio = {"xheight": 0.48, "arabic": 0.63}.get(ref_metric, 0.70)
 
     return ref_metric, target_ratio
 
@@ -915,6 +1138,7 @@ def cmd_process(args):
         print(f"No fonts found in {args.input}/")
         return
 
+    calibs = get_calibrations(fonts, args)
     infos = []
     for path in fonts:
         info = analyze_font(path)
@@ -932,10 +1156,7 @@ def cmd_process(args):
         print(f"Processing ({mode}): {path.name}")
 
         if mode == "scale":
-            sample = ARABIC_SAMPLE if info["is_arabic"] else LATIN_SAMPLE
-            ref, tgt = _resolve_ref(args.ref_metric, args.target_ratio, info["is_arabic"])
-            scale_outlines(font, target_ratio=tgt, ref_metric=ref,
-                           sample=sample, font_path=str(path))
+            _scale_font(font, path, info, args, calibs)
 
         normalize_metrics(font, btbd_ratio=args.btbd_ratio)
 
@@ -948,14 +1169,16 @@ def cmd_process(args):
         font.close()
         print(f"  -> {out}")
 
-    build_preview(args.input, args.output, infos)
+    _report_untrusted()
+    build_preview(args.input, args.output, infos, calibs)
     if not args.no_browser:
         webbrowser.open(PREVIEW_FILE.resolve().as_uri())
 
 
 def cmd_preview(args):
-    infos = [analyze_font(p) for p in find_fonts(args.input)]
-    build_preview(args.input, args.output, infos)
+    fonts = find_fonts(args.input)
+    infos = [analyze_font(p) for p in fonts]
+    build_preview(args.input, args.output, infos, _preview_calibs(fonts, args))
     if not args.no_browser:
         webbrowser.open(PREVIEW_FILE.resolve().as_uri())
 
@@ -963,18 +1186,20 @@ def cmd_preview(args):
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 def _add_norm_args(p):
-    p.add_argument("--mode", choices=["metrics", "scale"], default="metrics",
+    p.add_argument("--mode", choices=["metrics", "scale"], default="scale",
                    help="metrics: adjust OS/2+hhea only; scale: rescale outlines")
-    p.add_argument("--ref", choices=["auto", "xheight", "rendered", "bbox"],
+    p.add_argument("--ref", choices=["auto", "fused", "xheight", "arabic", "rendered", "bbox"],
                    default="auto", dest="ref_metric",
                    help=("Reference metric for scale mode. "
-                         "auto: xheight for Latin, rendered for Arabic; "
-                         "xheight: OS/2 sxHeight (best for Latin); "
+                         "auto/fused: robust fusion of 5 size measures (Latin and Arabic; see perceived_size.py), "
+                         "falling back to xheight/arabic where it cannot apply; "
+                         "xheight: measured x/z/v/w height (Latin); "
+                         "arabic: alef/lam ascender height; "
                          "rendered: 85%%-ink-mass height (HarfBuzz+FreeType); "
                          "bbox: bounding-box fallback. (default: auto)"))
     p.add_argument("--target-ratio", type=float, default=None, metavar="R",
                    help=("Target ref_height/UPM ratio. "
-                         "Defaults: 0.48 for xheight, 0.70 for rendered/bbox."))
+                         "Defaults: 0.48 xheight, 0.63 arabic, 0.70 rendered/bbox."))
     p.add_argument("--btbd-ratio", type=float, default=1.20, metavar="R",
                    help="Baseline-to-baseline/UPM target (default: 1.20)")
 
@@ -986,6 +1211,9 @@ def main():
     )
     parser.add_argument("--input",      type=Path, default=INPUT_DIR, metavar="DIR")
     parser.add_argument("--output",     type=Path, default=OUTPUT_DIR, metavar="DIR")
+    parser.add_argument("--calibration", type=Path, default=None, metavar="FILE",
+                        help="fusion calibration: loaded if the file exists, otherwise learned from "
+                             "--input and written there (default: calibration.json)")
     parser.add_argument("--no-browser", action="store_true",
                         help="Don't auto-open the preview in a browser")
 
@@ -1000,7 +1228,7 @@ def main():
     args = parser.parse_args()
 
     # Ensure normalize args exist for commands that don't declare them
-    for attr, default in [("mode", "metrics"), ("target_ratio", None),
+    for attr, default in [("mode", "scale"), ("target_ratio", None),
                           ("btbd_ratio", 1.20), ("ref_metric", "auto")]:
         if not hasattr(args, attr):
             setattr(args, attr, default)

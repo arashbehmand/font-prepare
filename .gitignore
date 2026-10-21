@@ -3,3 +3,8 @@ fonts-*/
 .vscode/
 __pycache__/
 debug-render/
+.hyperglot-cache
+.serena/
+calibration.json
+preview.html
+rate.html

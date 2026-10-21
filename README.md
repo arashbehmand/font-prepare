@@ -13,8 +13,9 @@ This is not a polished font engineering toolkit. It is a practical personal tool
 
 ## Current heuristics
 
-- Latin defaults to `xheight`
-- Arabic/Persian defaults to a rendered sample-height check with a width guard
+- Latin defaults to `xheight`, measured from the real `x/z/v/w` outlines (`OS/2.sxHeight` is not trusted)
+- Arabic/Persian defaults to `arabic`: the geometric mean of the medial beh/seen height and the mean letter advance
+- `scale` is the default mode; CFF/`.otf` and Graphite fonts are scaled too (only variable fonts fall back to metrics-only)
 - line spacing is normalized to `1.20 * UPM`
 - CFF, variable, and some Graphite fonts fall back to metrics-only mode
 
@@ -57,13 +58,24 @@ python font_prepare.py --no-browser preview
 
 Useful flags:
 
-- `--mode metrics` only fixes vertical metrics
-- `--mode scale` rescales outlines, then fixes metrics
+- `--mode metrics` only fixes vertical metrics (does NOT change glyph size)
+- `--mode scale` (default) rescales outlines, then fixes metrics
 - `--ref auto` uses `xheight` for Latin and rendered measurement for Arabic/Persian
 - `--target-ratio` overrides the default visual target
 - `--btbd-ratio` changes the baseline-to-baseline target
 
 There are also separate `normalize` and `label` commands if you want those steps split.
+
+## Verifying the result
+
+The tool must not grade its own homework, so `verify_render.py` re-measures fonts with headless Chrome (Blink/Skia/HarfBuzz, no fontTools or FreeType) at one fixed size:
+
+```bash
+python verify_render.py                    # fonts-in vs fonts-out
+python verify_render.py --min-within 0.9   # exit 1 unless >=90% of fonts land within +-15% of the median
+```
+
+Note: `process` also runs hyperglot labelling, which takes ~30 s per font. Use `normalize` when you only care about size.
 
 ## Notes
 
